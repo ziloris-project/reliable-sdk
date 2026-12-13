@@ -21,3 +21,22 @@ Network privacy and data-quality fixes (1.6.0).
 **Web Vitals.** Non-finite or absurd values (time metrics over 10 minutes, CLS over 10) are dropped. CLS attribution sources carry the layout-shift score instead of a pixel distance.
 
 **Delivery.** When the page is hidden or unloading, child events no longer wait for the `/sessions` response before being sent (the first page view of quick bounces was lost); everything is sent at once with `keepalive`, within the browser's keepalive budget.
+
+**Errors and console.**
+- Console captures are sent with `source: 'console'` (was `'manual'`).
+- The warning for a second `init()` call goes through the SDK logger and is no longer captured as an app error. The React provider reuses an existing client.
+- Crash detection also covers Turbopack chunk-load failures (`Failed to load chunk`, `Loading CSS chunk`), `Hydration failed`, and Minified React errors #418, #423 and #425.
+- `network_event_uuid` is set only when the correlated request failed, and never on WebSocket errors.
+- `browser_state` (cookies and `localStorage`) is redacted with the same sensitive-key and value rules, signed cookies included.
+
+**WebSocket.**
+- Close codes 1000, 1001 and 1005 are clean closes: no error event, and `had_error` is false.
+- `reconnect_count` counts opens of the same URL template within 5 minutes, so slow reconnect loops show up.
+- URLs keep `wss://` and the host, and templates have no query string.
+- Duplicate WebSocket error events across tabs are removed (Web Locks).
+
+**Replay.**
+- A JS error always gets an upload, even inside the 10 s gap.
+- 4xx responses no longer trigger uploads.
+- The 10 s post-error extension is tracked per chunk, so a second flush no longer cancels the first chunk's extension.
+- An upload rejected with "Unknown session" is retried after the session is created.

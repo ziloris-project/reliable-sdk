@@ -19,7 +19,14 @@ const SENSITIVE_KEY_SOURCE =
     + '|turnstile|captcha|credential|private[-_]?key|phone|mobile|msisdn|ssn|cvv|cvc'
     + '|card[-_]?number|iban|pin$';
 
-let sensitiveKeyRe = new RegExp(SENSITIVE_KEY_SOURCE, 'i');
+/**
+ * The built-in C1 sensitive-key rule (case-insensitive, unanchored except
+ * `sig$` and `pin$`). Does not include `redactKeys`; use `isSensitiveKey`
+ * to honour those too.
+ */
+export const SENSITIVE_KEY_RE = new RegExp(SENSITIVE_KEY_SOURCE, 'i');
+
+let sensitiveKeyRe = SENSITIVE_KEY_RE;
 
 /**
  * Add integrator-supplied sensitive keys (`redactKeys` option) to the
@@ -45,7 +52,9 @@ export const REDACTED = '[redacted]';
 
 // ── value patterns ──────────────────────────────────────────────────────
 
-const JWT_RE = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g;
+/** C1 JWT value pattern. Global flag: use with `replace`, or reset
+ *  `lastIndex` before `test`/`exec`. */
+export const JWT_RE = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g;
 
 // Also matches the percent-encoded form (jane%40example.com), which is how
 // an email usually appears in a URL's query string.
@@ -217,6 +226,9 @@ export function scrubBody(body: string | null | undefined, maxBytes = BODY_MAX_B
     const { text, truncated } = truncateUtf8(redacted, maxBytes);
     return truncated ? `${text}…[truncated]` : text;
 }
+
+/** Alias of `scrubBody`, for callers that think of it as body redaction. */
+export const redactBody = scrubBody;
 
 // ── URLs, paths, selectors ──────────────────────────────────────────────
 

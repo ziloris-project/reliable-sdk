@@ -23,7 +23,7 @@ export interface ResolvedConfig {
     captureWebSockets: boolean;
     captureRequestBodies: CaptureRequestBodies;
     ignoreUrls: ReadonlyArray<string | RegExp>;
-    redactKeys: readonly string[];
+    redactKeys: string[];
     release: string | null;
 }
 
@@ -81,7 +81,7 @@ export function resolveConfig(input: ReliableConfig): ResolvedConfig {
         captureWebSockets:  input.captureWebSockets ?? true,
         captureRequestBodies,
         ignoreUrls:         Object.freeze(ignoreUrls),
-        redactKeys:         Object.freeze(redactKeys),
+        redactKeys,
         release:            input.release?.trim() || null,
     });
 }

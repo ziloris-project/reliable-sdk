@@ -10,7 +10,7 @@ npx @reliableapp/frontend-cli sourcemaps upload \
   --url-prefix=https://app.example.com/
 ```
 
-That's it on a supported platform — release SHA auto-detects, project IDs come from env vars.
+That's it on a supported platform — release SHA auto-detects, and the `RELIABLE_TOKEN` names the project.
 
 ## Installation
 
@@ -118,10 +118,10 @@ Without `release`, events arrive but the resolver has no way to find the right m
 | `--dist <path>` | required | Local path to the build output folder |
 | `--url-prefix <url>` | required | Browser-visible URL prefix that maps to `--dist` root |
 | `--environment <env>` | `production` | `production` / `staging` / `development` |
-| `--api <url>` | Reliable backend | Override for self-hosted backends |
+| `--api <url>` | `$RELIABLE_API_URL`, else `https://reliablebackend.ziloris.com/api` | Override for self-hosted backends |
 | `--concurrency <n>` | `4` | Parallel upload workers |
 | `--force` | — | Bypass the CI safety check (use with care) |
-| `--dry-run` | — | Walk and report what would be uploaded; don't POST |
+| `--dry-run` | — | Walk and report what would be uploaded; don't POST. Still needs a token and a release, and runs after the CI check, so add `--force` to try it locally. |
 
 ## How `--url-prefix` works
 
@@ -144,13 +144,19 @@ Match the prefix to whatever URL your CDN actually serves the JS from.
 
 Release SHA is auto-resolved from these env vars (in order):
 
-`GITHUB_SHA` · `CI_COMMIT_SHA` · `VERCEL_GIT_COMMIT_SHA` · `COMMIT_REF` (Netlify) · `RAILWAY_GIT_COMMIT_SHA` · `RENDER_GIT_COMMIT` · `CF_PAGES_COMMIT_SHA` · `SOURCE_COMMIT` (Coolify, Heroku) · `CIRCLE_SHA1` · `BUILDKITE_COMMIT` · `BITBUCKET_COMMIT` · `BUILD_SOURCEVERSION` (Azure) · `GIT_COMMIT` · `COMMIT_SHA`
+`GITHUB_SHA` · `CI_COMMIT_SHA` · `VERCEL_GIT_COMMIT_SHA` · `COMMIT_REF` (Netlify) · `RAILWAY_GIT_COMMIT_SHA` · `RENDER_GIT_COMMIT` · `CF_PAGES_COMMIT_SHA` · `SOURCE_COMMIT` (Coolify, Heroku) · `SOURCE_VERSION` (Heroku) · `CIRCLE_SHA1` · `BUILDKITE_COMMIT` · `BITBUCKET_COMMIT` · `BUILD_SOURCEVERSION` (Azure) · `GIT_COMMIT` · `COMMIT_SHA` · `RELEASE` · `RELEASE_ID`
 
-Pass `--release` explicitly if your platform isn't on this list.
+If none is set, the CLI falls back to `git rev-parse HEAD` (works when `.git/` is in the build context). Otherwise pass `--release` or set `RELEASE`.
 
 ## Safety
 
-The CLI refuses to upload when no CI env var is detected, to prevent your local builds from polluting the release index. Override with `--force` only when you know what you're doing.
+The CLI skips the upload when none of these env vars is set, so local builds don't pollute the release index:
+
+`CI` · `GITHUB_ACTIONS` · `GITLAB_CI` · `BUILDKITE` · `CIRCLECI` · `VERCEL` · `NETLIFY` · `CLOUDFLARE_PAGES` · `BITBUCKET_BUILD_NUMBER` · `TF_BUILD` · `JENKINS_URL` · `TEAMCITY_VERSION`
+
+The skip prints a notice and **exits 0**, so it won't fail your build, which also means it can pass silently on a platform that sets none of them. If your build logs show "Skipping sourcemap upload", set `CI=true` in the platform's build env or pass `--force`.
+
+Exit codes: `0` uploaded or skipped, `1` at least one file failed to upload (after 3 retries with backoff), `2` bad configuration (missing token, release, or dist folder).
 
 ## License
 

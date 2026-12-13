@@ -1,4 +1,4 @@
-// @reliable/react — React bindings for @reliableapp/frontend-core.
+// @reliableapp/react — React bindings for @reliableapp/frontend-core.
 // Re-exports the full core public API and adds React-specific primitives:
 //   <ReliableProvider>       — initializes the SDK, exposes context
 //   <ReliableErrorBoundary>  — catches render crashes, reports with componentStack
@@ -35,7 +35,7 @@ export {
 } from './router';
 
 // ── Core re-exports ───────────────────────────────────────────────────────
-// Consumers only need to install @reliable/react; they get the full API.
+// Consumers only need to install @reliableapp/react; they get the full API.
 export {
     init,
     getClient,

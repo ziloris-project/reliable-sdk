@@ -1,8 +1,8 @@
 # Reliable SDK — Core Features
 
-Per-feature scope + build order. Sections are ordered in the sequence we'll
-actually implement them. Within each section, the bullets are the concrete
-build steps (not a wishlist).
+Per-feature scope + build order. This started as the v1 design doc; it is
+kept in sync with the shipped SDK where it describes behaviour. For the
+public contract see [README.md](./README.md).
 
 ---
 
@@ -11,8 +11,8 @@ build steps (not a wishlist).
 Everything the three feature groups need before a single event can fly.
 
 ### 0.1 Init API
-- Single entry: `reliable.init({ publicKey, endpoint?, sampleRate?, debug? })`.
-- `endpoint` defaults to `https://ingest.reliable.dev/v1` (dev override allowed).
+- Single entry: `init({ publicKey, endpoint?, sampleRate?, debug?, ... })`, a named export (there is no `reliable` namespace object).
+- `endpoint` defaults to `https://reliablebackend.ziloris.com/api/v1/ingest`.
 - Throws synchronously on missing `publicKey` — fail loud in dev, never silent.
 - Idempotent: calling `init` twice is a no-op with a console warning.
 - After init, `reliable` is a singleton holding: config, session, transport, scrubbers.
@@ -59,10 +59,9 @@ mean what they say.
   - 5s debounce after last enqueue
   - `visibilitychange` → `hidden`
   - `pagehide` / `beforeunload`
-- Delivery preference:
-  1. `navigator.sendBeacon` when available and payload < 64KB (survives unload).
-  2. `fetch(..., { keepalive: true })` fallback.
-  3. Regular `fetch` for non-unload flushes.
+- Delivery: `fetch(..., { keepalive: true })` for every flush, so the
+  page-hide flush survives unload. `sendBeacon` is not used (it can't set
+  the `x-reliable-key` header).
 - Retry: single retry with 500ms backoff on network failure, then drop.
   (Don't build an offline queue in v1 — too much state, too little return.)
 - Auth: `x-reliable-key: <publicKey>` on every request.
@@ -81,17 +80,18 @@ mean what they say.
   marks it dark, so it stops sending after its first request.
 
 ### 0.5 Scope & identify
-- `reliable.identify({ externalId, email?, name?, traits? })` → attaches
+- `identify({ externalId, email?, name?, traits? })` → attaches
   user to current session; fires `POST /ingest/identify`.
-- `reliable.setTag(key, value)` / `setTags({})` → merged into every event.
-- `reliable.addBreadcrumb({ category, message, level, data })` → in-memory
+- `setTag(key, value)` / `setTags({})` → merged into error events only.
+  The scope is not cleared when the session rotates.
+- `addBreadcrumb({ category, message, level, data })` → in-memory
   ring buffer of last 30, attached to error events for context. Clicks
   (selector, tag, coordinates, never text) and route changes are added
   automatically. An error is only attributed to a click or route change
   from the last second.
 
 ### 0.6 Scrubbers
-- PII regex on strings: email, credit card, SSN-ish patterns → replaced with `[redacted]`.
+- PII regex on strings: emails → `[email]`, credit-card-shaped digit runs → `[cc]`. No SSN or JWT patterns.
 - URL sanitizer: redact query params in a denylist (`token`, `auth`, `sid`, etc.).
 - Path scrubber: every page path the SDK reports (`getCurrentPath()`,
   navigation from/to, the session's entry path and referrer) redacts those
@@ -130,9 +130,8 @@ Each metric carries: `metric`, `value`, `rating` (`good` / `needs_improvement` /
      their own vitals window).
    - Map `rating` from web-vitals' built-in rating.
    - Enqueue `{ uuid, session_uuid, metric, value, rating, path, occurred_at }`.
-5. **SPA route changes**: on navigation (`push` / `replace` / `pop`), call
-   `web-vitals`'s per-route APIs where available; for metrics that are
-   page-load-only (LCP, FCP, TTFB), only the initial route gets them.
+5. **SPA route changes**: not implemented. Vitals are reported once per
+   page load; later route changes don't get their own vitals.
 6. Honor `capture_vitals` flag: if false, skip registration entirely.
 
 ---
@@ -144,7 +143,7 @@ Each metric carries: `metric`, `value`, `rating` (`good` / `needs_improvement` /
 Catch uncaught JS errors and unhandled promise rejections; attach breadcrumbs.
 
 **What we capture**
-- `message`, `stack`, `type` (`js` / `unhandled_promise`)
+- `message`, `stack`, `source` (`js` / `unhandled` / `manual`)
 - `filename`, `lineno`, `colno`
 - `fingerprint` — hash of `(message + top stack frame)` so the server can
   group occurrences into error_groups.
@@ -160,17 +159,20 @@ Catch uncaught JS errors and unhandled promise rejections; attach breadcrumbs.
    (prevents render-loop floods from killing the queue).
 6. Attach current breadcrumbs + tags + user from scope.
 7. Enqueue → `POST /ingest/errors`.
-8. Source maps: out of scope in v1. We send raw stacks; symbolication can
-   happen server-side later.
+8. Source maps: stacks are sent raw and symbolicated server-side from maps
+   uploaded with `@reliableapp/frontend-cli` (matched by `release`).
 
 ### 2B. Network
 
 Monkey-patch `fetch` and `XMLHttpRequest` on init.
 
 **What we capture**
-- `method`, `url` (scrubbed), `status`, `duration_ms`, `size_bytes`
-- `failed` (boolean: network error or status ≥ 400)
-- `initiator` (`fetch` / `xhr`)
+- `method`, `url` (scrubbed), `url_template`, `status_code`, `duration_ms`
+- timing: `dns_ms`, `connect_ms`, `ttfb_ms`, `download_ms`
+- `request_size` (body byte length), `response_size`
+- `request_headers` / `response_headers` (sensitive ones redacted)
+- `request_body` (every reported request) and `response_body` (failures
+  only), cut at 2 KB, email/card-scrubbed
 - `path` (the app route that triggered it), `occurred_at`
 
 **Build steps**
@@ -183,8 +185,9 @@ Monkey-patch `fetch` and `XMLHttpRequest` on init.
    - Runs URL scrubber before enqueuing.
 3. XHR: wrap `open` to stash method+url, wrap `send` to attach `loadend`
    listener that records status + duration.
-4. **Default sampling**: only enqueue failures (status ≥ 400 or thrown).
-   Opt-in full sampling via `init({ captureAllRequests: true })`.
+4. **Default sampling**: every request is enqueued
+   (`captureAllRequests` defaults to `true`). `captureAllRequests: false`
+   reports failures only (status ≥ 400 or thrown).
 5. **Self-ignore**: any request whose URL starts with the ingest endpoint
    is skipped (otherwise we'd infinite-loop reporting our own POSTs).
 6. Enqueue → `POST /ingest/network`.
@@ -253,8 +256,7 @@ Track route changes in SPAs and traditional apps.
    - After calling original, emit `push` or `replace` with new `to_path`
      when the pathname changed.
 3. Listen for `popstate` → emit `pop` when the pathname changed.
-4. Crucially: **re-arm Core Web Vitals** on each push/replace so per-route
-   vitals work on SPAs (see vitals section 5).
+4. Core Web Vitals are not re-armed on route changes (see vitals section 5).
 5. Enqueue → `POST /ingest/navigation`.
 
 ### 3C. Sessions wiring (bounce, duration, page views)
@@ -292,8 +294,8 @@ above features are wired.
 7. **Sessions wiring sanity pass** (3C) — verify bounce/duration/PV rollups
    look right end-to-end.
 
-**Out of scope for v1**: source map symbolication, offline event queue,
-React component stack traces.
+**Out of scope for v1**: offline event queue. (Source map symbolication
+and React component stacks have since shipped.)
 
 ---
 

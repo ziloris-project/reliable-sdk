@@ -106,7 +106,10 @@ For the Pages Router, mount in `_app.tsx`. See the
 
 Initialises the SDK exactly once (idempotent through React StrictMode
 and HMR), exposes the client via context, and flushes the outbound
-queue on unmount so events aren't lost during hot reload.
+queue on unmount so events aren't lost during hot reload. If the SDK is
+already initialised (the provider remounted, or you called `init()`
+yourself), the provider reuses that client and the config passed to the
+later mount is ignored.
 
 Accepts the same `ReliableConfig` shape as `init()` from the core
 package — see the [config reference](https://reliable.ziloris.com/docs/configuration).

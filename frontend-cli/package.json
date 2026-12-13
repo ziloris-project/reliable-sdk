@@ -1,6 +1,6 @@
 {
     "name": "@reliableapp/frontend-cli",
-    "version": "1.0.5",
+    "version": "1.0.6",
     "description": "Reliable frontend CLI — upload sourcemaps and manage frontend releases from CI. Built by Ziloris · https://ziloris.com",
     "license": "Apache-2.0",
     "homepage": "https://github.com/ziloris-project/reliable-sdk/tree/main/frontend-cli#readme",

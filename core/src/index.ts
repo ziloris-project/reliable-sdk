@@ -29,8 +29,10 @@ let _client: InternalClient | null = null;
  */
 export function init(config: ReliableConfig): ReliableClient {
     if (_client) {
-        // eslint-disable-next-line no-console
-        console.warn('[reliable] init() called more than once — ignoring.');
+        // Through the SDK logger, never the global console: once console
+        // capture is installed, console.warn is patched and this warning
+        // would be reported as an error in the integrator's own app.
+        _client.context.logger.warn('init() called more than once — ignoring.');
         return _client;
     }
     _client = createClient(config);

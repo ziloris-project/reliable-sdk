@@ -2,7 +2,7 @@
 // via context to all child components, and flushes buffered events on unmount.
 
 import React, { createContext, useContext, useEffect, useRef } from 'react';
-import { init, flush } from '@reliableapp/frontend-core';
+import { init, flush, getClient } from '@reliableapp/frontend-core';
 import type { ReliableClient, ReliableConfig } from '@reliableapp/frontend-core';
 
 const ReliableContext = createContext<ReliableClient | null>(null);
@@ -25,10 +25,12 @@ export interface ReliableProviderProps {
 export function ReliableProvider({ config, children }: ReliableProviderProps) {
     // Initialize exactly once. Calling init() in render body (guarded by ref)
     // is intentional — useEffect would be too late for errors thrown during
-    // first render, and we need the client before children mount.
+    // first render, and we need the client before children mount. A provider
+    // that remounts (layout change, StrictMode, a second provider) reuses the
+    // existing client instead of calling init() again.
     const clientRef = useRef<ReliableClient | null>(null);
     if (clientRef.current === null) {
-        clientRef.current = init(config);
+        clientRef.current = getClient() ?? init(config);
     }
 
     useEffect(() => {

@@ -6,7 +6,7 @@ const program = new Command();
 program
     .name('reliableapp-frontend')
     .description('Reliable frontend CLI — sourcemaps, releases, and other build-time uploads')
-    .version('1.0.0');
+    .version('1.0.5');
 
 const sourcemaps = program
     .command('sourcemaps')

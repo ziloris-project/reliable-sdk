@@ -43,7 +43,7 @@ export function useReliableRouter(pathname: string): void {
  *
  * @example
  * import { useRouter } from 'next/router';
- * import { useReliableNextPagesRouter } from '@reliable/react';
+ * import { useReliableNextPagesRouter } from '@reliableapp/react';
  *
  * export function MyApp({ Component, pageProps }) {
  *     const router = useRouter();

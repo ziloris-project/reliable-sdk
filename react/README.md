@@ -52,31 +52,45 @@ export default function App() {
 }
 ```
 
-That's enough to capture errors, web vitals, network failures,
+That's enough to capture errors, web vitals, network requests,
 interactions, session replays, WebSockets, and console output across
 the whole app. Every component-tree crash from `ReliableErrorBoundary`
 is reported with the React component stack alongside the JS stack.
 
 ## Next.js
 
-For the App Router, mount the provider inside `app/layout.tsx`:
+The package does not mark itself `'use client'`, so with the App Router
+put the provider in a small client component and render that from
+`app/layout.tsx`. That keeps the layout a Server Component, so `metadata`
+exports still work:
 
 ```tsx
-// app/layout.tsx
+// app/providers.tsx
 'use client';
 
 import { ReliableProvider } from '@reliableapp/react';
+
+export function Providers({ children }: { children: React.ReactNode }) {
+    return (
+        <ReliableProvider config={{
+            publicKey: process.env.NEXT_PUBLIC_RELIABLE_KEY!,
+            release:   process.env.NEXT_PUBLIC_GIT_SHA,
+        }}>
+            {children}
+        </ReliableProvider>
+    );
+}
+```
+
+```tsx
+// app/layout.tsx
+import { Providers } from './providers';
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
     return (
         <html>
             <body>
-                <ReliableProvider config={{
-                    publicKey: process.env.NEXT_PUBLIC_RELIABLE_KEY!,
-                    release:   process.env.NEXT_PUBLIC_GIT_SHA,
-                }}>
-                    {children}
-                </ReliableProvider>
+                <Providers>{children}</Providers>
             </body>
         </html>
     );
@@ -100,12 +114,13 @@ package — see the [config reference](https://reliable.ziloris.com/docs/configu
 ### `<ReliableErrorBoundary fallback={...}>`
 
 A standard React error boundary that, on catch, forwards the error to
-Reliable along with the React `componentStack`. Pair with a `key`
-prop to reset on navigation:
+Reliable along with the React `componentStack`. `fallback` is either a
+node or a function called with `(error, reset)`. Pair with a `key` prop
+to reset on navigation:
 
 ```tsx
 <ReliableErrorBoundary
-    fallback={({ error, reset }) => (
+    fallback={(error, reset) => (
         <div>
             <h1>Something broke.</h1>
             <button onClick={reset}>Try again</button>
@@ -168,9 +183,9 @@ import {
 } from '@reliableapp/react';
 ```
 
-The adapters push navigation breadcrumbs and update `getCurrentPath()`
-so subsequent errors / vitals / network events know which route they
-fired from. Mount once at the root of the routed subtree.
+The adapters add a navigation breadcrumb on each path change. (The
+route that errors, vitals and network events report comes from the
+core SDK's own History listener, which works without an adapter.) Mount once at the root of the routed subtree.
 
 For the Next.js App Router or React Router v6, use
 `useReliableRouter()` with the relevant location hook:

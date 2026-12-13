@@ -21,6 +21,7 @@
         "build": "pnpm -r build",
         "dev": "pnpm -r --parallel dev",
         "typecheck": "pnpm -r typecheck",
+        "test": "pnpm -r test",
         "clean": "pnpm -r clean",
         "changeset": "changeset",
         "version": "changeset version && pnpm install --lockfile-only",

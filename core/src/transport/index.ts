@@ -104,6 +104,17 @@ export function createTransport({ config, logger, isSampled, onSampledOut }: Tra
         const sessions = batch.filter((e) => e.path === '/sessions');
         let rest       = batch.filter((e) => e.path !== '/sessions');
 
+        // Except when the page is going away: anything not handed to fetch
+        // synchronously in this handler is lost, and waiting for the
+        // /sessions response first lost the first page view of quick
+        // bounces. Start every request now (sessions first, so they reach
+        // the server first), all with keepalive.
+        if (opts.unloading && sessions.length > 0) {
+            const pending = [...sessions, ...rest].map((e) => sendEvent(config, e, opts));
+            await Promise.all(pending);
+            return;
+        }
+
         // The backend applies the project's sample-rate setting per session
         // and answers a sampled-out session start with `sampled: false`.
         // Drop that session's other events from this batch, and let the

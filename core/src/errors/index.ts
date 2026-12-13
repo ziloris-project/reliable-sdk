@@ -7,7 +7,7 @@
 // (so the backend can group occurrences), de-duped within a 5s window to
 // prevent render-loop floods, and enriched with:
 //   • router_history       — last 10 route changes (from navigation module)
-//   • browser_state        — cookies + localStorage (scrubbed)
+//   • browser_state        — cookies + localStorage (redacted, see browser-state.ts)
 //   • trigger              — page_load / click / navigation / api_response / timer
 //   • component_stack      — optional, set by React error boundaries
 //   • severity             — heuristic (crash → critical, console.warn → low, else medium)
@@ -16,11 +16,11 @@ import type { SdkContext } from '../context';
 import { getCurrentPath, getRouterHistory } from '../navigation';
 import { getRecentNetwork } from '../network';
 import { triggerReplayFlush } from '../replay';
-import { scrubString } from '../scrub';
 import { uuid } from '../util/uuid';
+import { collectBrowserState } from './browser-state';
 import { nowIso } from '../util/now';
 
-export type ErrorSource = 'js' | 'unhandled' | 'manual' | 'react';
+export type ErrorSource = 'js' | 'unhandled' | 'manual' | 'react' | 'console';
 export type ErrorTrigger = 'page_load' | 'click' | 'navigation' | 'api_response' | 'timer' | 'unknown';
 export type ErrorSeverity = 'low' | 'medium' | 'high' | 'critical';
 
@@ -50,6 +50,14 @@ interface NormalizedError {
     isCrash?: boolean;
     severity?: ErrorSeverity;
     tags?: Record<string, string | number | boolean>;
+    /** False for errors that no HTTP request can have caused (WebSocket
+     *  lifecycle errors): no network correlation, no api_response trigger. */
+    correlateNetwork?: boolean;
+}
+
+/** SDK-internal capture options (console and WebSocket modules). */
+export interface InternalCaptureOptions extends CaptureOptions {
+    correlateNetwork?: boolean;
 }
 
 /** De-dup window: same fingerprint within this period is dropped. */
@@ -65,9 +73,6 @@ const PAGE_LOAD_WINDOW_MS = 2_000;
 // without this window an error ten minutes after the last click would still
 // be blamed on that click.
 const CRUMB_TRIGGER_WINDOW_MS = 1_000;
-
-/** Value truncation for browser_state entries — stops mega-tokens from bloating payloads. */
-const STATE_VALUE_MAX = 200;
 
 const pageLoadedAt = typeof performance !== 'undefined' ? performance.timeOrigin + performance.now() : Date.now();
 
@@ -165,7 +170,7 @@ export function destroyErrors(): void {
  * Returns the event UUID, or `null` if the SDK isn't initialized or the
  * error was de-duped.
  */
-export function captureException(error: unknown, options: CaptureOptions = {}): string | null {
+export function captureException(error: unknown, options: InternalCaptureOptions = {}): string | null {
     if (!activeContext) return null;
 
     let message: string;
@@ -191,6 +196,7 @@ export function captureException(error: unknown, options: CaptureOptions = {}): 
         isCrash: options.isCrash,
         severity: options.severity,
         tags: options.tags,
+        correlateNetwork: options.correlateNetwork,
     });
 }
 
@@ -199,12 +205,29 @@ export function captureException(error: unknown, options: CaptureOptions = {}): 
  * — e.g. "payment retry succeeded after 3 attempts" at severity 'low'.
  */
 export function captureMessage(message: string, options: CaptureMessageOptions = {}): string | null {
+    return captureMessageFrom('manual', message, options);
+}
+
+/**
+ * Internal: a message captured from console.error / console.warn. Sent with
+ * `source: 'console'` so the backend can tell console noise from messages
+ * the app reported on purpose.
+ */
+export function captureConsoleMessage(message: string, severity: ErrorSeverity): string | null {
+    return captureMessageFrom('console', message, { severity });
+}
+
+function captureMessageFrom(
+    source: ErrorSource,
+    message: string,
+    options: CaptureMessageOptions,
+): string | null {
     if (!activeContext) return null;
 
     return captureNormalizedError({
         message,
         stack: new Error(message).stack ?? null,
-        source: 'manual',
+        source,
         severity: options.severity ?? 'medium',
         tags: options.tags,
     });
@@ -240,7 +263,8 @@ function captureNormalizedError(err: NormalizedError): string | null {
     const eventUuid = uuid();
 
     const crumbs = ctx.breadcrumbs.list();
-    const trigger = classifyTrigger(crumbs);
+    const correlate = err.correlateNetwork !== false;
+    const trigger = classifyTrigger(crumbs, correlate);
     const isCrash = err.isCrash ?? detectCrash(err);
     const severity = err.severity ?? classifySeverity(err, isCrash);
 
@@ -267,17 +291,25 @@ function captureNormalizedError(err: NormalizedError): string | null {
         severity,
         path,
         router_history: getRouterHistory().slice(),
-        browser_state: collectBrowserState(),
+        browser_state: collectBrowserState(extraRedactKeys(ctx)),
         breadcrumbs: crumbs,
         tags: mergedTags,
-        // UUID of the request that plausibly caused this error, so the backend
-        // can link the error to its failing network call (the Network tab).
-        network_event_uuid: correlatedNetworkUuid(),
+        // UUID of the failed request that plausibly caused this error, so the
+        // backend can link the error to it (the Network tab). Only failed
+        // requests: a 200 that finished just before an unrelated error is
+        // not its cause. Never for WebSocket errors.
+        network_event_uuid: correlate ? correlatedNetworkUuid() : null,
         occurred_at: nowIso(),
     });
 
     pendingComponentStack = null;
-    triggerReplayFlush(ctx, eventUuid);
+    // Replay priority: errors the app actually threw or reported get an
+    // upload even right after a network/click upload. Console warnings get
+    // none; console.error and WebSocket errors are ordinary triggers.
+    if (!(err.source === 'console' && severity === 'low')) {
+        const priority = err.source === 'console' || !correlate ? 'signal' : 'error';
+        triggerReplayFlush(ctx, eventUuid, priority);
+    }
     ctx.logger.debug('error captured', err.source, err.message);
     return eventUuid;
 }
@@ -335,11 +367,12 @@ function simpleHash(str: string): string {
  */
 function classifyTrigger(
     crumbs: { category: string; timestamp: string }[],
+    considerNetwork: boolean,
 ): ErrorTrigger {
     const nowMs = Date.now();
     if (nowMs - pageLoadedAt < PAGE_LOAD_WINDOW_MS) return 'page_load';
 
-    if (recentNetworkWithinWindow(nowMs)) return 'api_response';
+    if (considerNetwork && recentNetworkWithinWindow(nowMs)) return 'api_response';
 
     for (let i = crumbs.length - 1; i >= 0; i--) {
         const c = crumbs[i]!;
@@ -361,63 +394,38 @@ function recentNetworkWithinWindow(nowMs: number): { eventUuid: string } | null 
     return nowMs - last.finishedAt < API_TRIGGER_WINDOW_MS ? last : null;
 }
 
-/** UUID of the network event correlated with this error (for the backend to
- *  link error_events.network_event_id → the failing request). Null unless a
- *  request finished within the trigger window. */
+/** UUID of the failed network event (status 0 or >= 400) that finished most
+ *  recently within the trigger window, for the backend to link
+ *  error_events.network_event_id → the failing request. Null when no request
+ *  failed in the window. */
 function correlatedNetworkUuid(): string | null {
-    return recentNetworkWithinWindow(Date.now())?.eventUuid ?? null;
+    const nowMs = Date.now();
+    const net = getRecentNetwork();
+    for (let i = net.length - 1; i >= 0; i--) {
+        const n = net[i]!;
+        if (nowMs - n.finishedAt >= API_TRIGGER_WINDOW_MS) break;
+        if (n.status === 0 || n.status >= 400) return n.eventUuid;
+    }
+    return null;
 }
 
-/** Grab what's visible on document.cookie and localStorage. Values are scrubbed
- *  (emails, CC-shaped) and truncated. Token-named keys are redacted entirely. */
-function collectBrowserState(): { cookies: Record<string, string>; localStorage: Record<string, string> } {
-    const cookies: Record<string, string> = {};
-    const ls: Record<string, string> = {};
-
-    try {
-        if (typeof document !== 'undefined' && document.cookie) {
-            for (const pair of document.cookie.split(';')) {
-                const idx = pair.indexOf('=');
-                if (idx < 0) continue;
-                const k = pair.slice(0, idx).trim();
-                const v = pair.slice(idx + 1).trim();
-                if (k) cookies[k] = redactValue(k, v);
-            }
-        }
-    } catch { /* third-party cookies can throw access errors */ }
-
-    try {
-        if (typeof localStorage !== 'undefined') {
-            for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                if (!k) continue;
-                const v = localStorage.getItem(k) ?? '';
-                ls[k] = redactValue(k, v);
-            }
-        }
-    } catch { /* partitioned storage can throw */ }
-
-    return { cookies, localStorage: ls };
+/** Extra sensitive keys from the `redactKeys` option (SDK 1.6.0, C2). Read
+ *  defensively: the option is resolved by the config module. */
+function extraRedactKeys(ctx: SdkContext): readonly string[] {
+    const keys = (ctx.config as { redactKeys?: unknown }).redactKeys;
+    return Array.isArray(keys) ? keys.filter((k): k is string => typeof k === 'string') : [];
 }
-
-const SENSITIVE_KEY_RE = /token|secret|password|auth(?!or)/i;
-
-function redactValue(key: string, value: string): string {
-    if (SENSITIVE_KEY_RE.test(key)) return '[REDACTED]';
-    const scrubbed = scrubString(value);
-    return scrubbed.length > STATE_VALUE_MAX
-        ? scrubbed.slice(0, STATE_VALUE_MAX) + '…'
-        : scrubbed;
-}
-
 function detectCrash(err: NormalizedError): boolean {
     // React error boundaries forward a componentStack — treat as crash.
     if (err.componentStack ?? pendingComponentStack) return true;
     if (err.source === 'react') return true;
-    // Chunk load failures kill the page.
-    if (/ChunkLoadError|Loading chunk/i.test(err.message)) return true;
-    // Hydration mismatch aborts rendering.
-    if (/Hydration failed/i.test(err.message)) return true;
+    // Chunk load failures kill the page: webpack ("ChunkLoadError",
+    // "Loading chunk 12 failed", "Loading CSS chunk 3 failed") and
+    // Turbopack / Next.js ("Failed to load chunk /_next/static/…").
+    if (/ChunkLoadError|Loading (CSS )?chunk|Failed to load chunk/i.test(err.message)) return true;
+    // Hydration mismatch aborts rendering. Production React builds only say
+    // "Minified React error #418/#423/#425" (text/hydration mismatches).
+    if (/Hydration failed|Minified React error #(418|423|425)\b/i.test(err.message)) return true;
     return false;
 }
 

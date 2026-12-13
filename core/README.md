@@ -45,8 +45,8 @@ That's it. The SDK now:
 - Reports [Core Web Vitals](https://web.dev/vitals/) (LCP, INP, CLS,
   TTFB, FCP) every page load.
 - Captures every `fetch` and `XMLHttpRequest` (successful ones too, unless
-  you set `captureAllRequests: false`) with timing breakdown, headers,
-  request body, and, for failures, the response body.
+  you set `captureAllRequests: false`) with timing breakdown and headers,
+  and, for failures, the redacted request and response bodies.
 - Records click and navigation breadcrumbs (scrubbed selectors and
   paths, never element text), dead and rage clicks, and WebSocket
   connection lifecycles.
@@ -62,7 +62,7 @@ and the events will start landing within seconds.
 |---|---|---|
 | `errors` | ✅ on | `window.error`, `unhandledrejection`, manual `captureException`. Stack normalisation + fingerprinting + de-dup. |
 | `vitals` | ✅ on | LCP / INP / CLS / TTFB / FCP via [`web-vitals`](https://github.com/GoogleChrome/web-vitals). Reported once per page load. |
-| `network` | ✅ on | `fetch` + `XHR` monkey-patch. Every request by default, with headers, request body, and the response body of failures. Set `captureAllRequests: false` to report failures only. |
+| `network` | ✅ on | `fetch` + `XHR` monkey-patch. Every request by default, with headers; failed requests (status 0 or ≥ 400) also carry the request and response bodies, redacted. Set `captureAllRequests: false` to report failures only, `captureRequestBodies` to change which requests carry a request body, and `ignoreUrls` to skip requests entirely. |
 | `clicks` | ✅ on | Every click becomes a breadcrumb. Dead and rage clicks on buttons and links are also sent as events. Both carry a scrubbed CSS-path-style selector and coordinates, never the element's text. Clicks that get a response (DOM change, navigation, scroll, focus change, request) are not dead. |
 | `navigation` | ✅ on | History and `popstate` listening; a page view per pathname change, and a breadcrumb per route change. Exposes `getCurrentPath()` (scrubbed) that other modules read. |
 | `replay` | ✅ on | rrweb session recording, kept separately per tab. Uploads the last 60 s before an error (from the full-page snapshot before them, so 60 to 90 s) and extends it with the 10 s after. Inputs are masked; `data-rl-mask` masks text and `data-rl-block` leaves an element out. Sampled-out sessions upload nothing. |
@@ -83,30 +83,55 @@ init({
 
 ## Privacy
 
-Read this before you ship: by default the SDK sends **request bodies**
-(form fields, JSON) of every `fetch`/XHR it reports, and the cookies and
-`localStorage` of the page with every error. Sensitive-named keys and
-headers are redacted and emails and card numbers are scrubbed, but nothing
-else is. Use `captureAllRequests: false` and `beforeSend` (below) to cut
-this down. Specifically:
+Read this before you ship: by default the SDK sends the headers of every
+`fetch`/XHR it reports, the request and response bodies of **failed**
+requests, and the cookies and `localStorage` of the page with every
+error. Everything goes through the redaction rules below first. Use
+`captureRequestBodies`, `ignoreUrls`, `redactKeys` and `beforeSend` to
+send less. Specifically:
 
+- **Redaction rules** (from 1.6.0), applied to bodies, headers, query
+  params and other free text:
+  - A value under a **sensitive key** becomes `[redacted]`, whatever its
+    type (nested objects and arrays included). A key is sensitive when its
+    name contains (case-insensitive) `password`/`passwd`/`passphrase`/`pass`,
+    `pwd`, `secret`, `token`, `otp`, `auth`, `apikey`/`api_key`, `session`,
+    `cookie`, `signature`, `turnstile`, `captcha`, `credential`,
+    `private_key`, `phone`, `mobile`, `msisdn`, `ssn`, `cvv`, `cvc`,
+    `card_number`, `iban`, or ends in `sig` or `pin`. Add your own with
+    `redactKeys`.
+  - In any remaining string: JWTs become `[jwt]`, email addresses
+    `[email]`, and card numbers `[cc]` (13–19 digits that pass the Luhn
+    check, so millisecond timestamps and long ids are left alone).
+- **Request and response bodies**: JSON is parsed, redacted by key and
+  re-serialized; `application/x-www-form-urlencoded` and `FormData`
+  fields are redacted by name (files are sent as `[file]`); Engine.IO /
+  socket.io frames such as `40{"token":"…"}` or `42["event",{…}]` keep
+  their prefix and have the JSON part redacted. Bodies are cut at 2 KB
+  after redaction. Request bodies are attached only to failed requests
+  (status 0 or ≥ 400) unless you set `captureRequestBodies: 'all'`
+  (or `'none'` to never send them); response bodies are only ever sent
+  for failures. SDK 1.5.x sent the request body of every reported
+  request and scrubbed only emails and card-shaped numbers.
 - **HTTP headers**: `authorization`, `cookie`, `set-cookie`,
-  `proxy-authorization`, `x-api-key`, `x-auth-token`, and Reliable's
-  own ingest key are always redacted to `[redacted]` before send.
-- **URL query params**: `token`, `access_token`, `id_token`,
+  `proxy-authorization`, `x-api-key`, `x-auth-token`, `x-csrf-token`,
+  `x-xsrf-token`, `x-session-token`, `x-access-token`,
+  `x-refresh-token`, Reliable's own ingest key, and any header whose
+  name is a sensitive key are sent as `[redacted]`.
+- **URLs**: the query params `token`, `access_token`, `id_token`,
   `refresh_token`, `auth`, `password`, `pwd`, `secret`, `api_key`,
-  `apikey`, `sid`, `session`, `code`, and `state` are replaced with
-  `[redacted]` in every captured URL and every page path the SDK
-  reports, and email addresses anywhere in a path are removed.
+  `apikey`, `sid`, `session`, `code`, `state`, and any sensitive key, are
+  replaced with `[redacted]` in every captured URL and every page path the
+  SDK reports; user info (`user:pass@`) is removed; emails, JWTs and card
+  numbers anywhere in the URL are replaced. `ws://`/`wss://` URLs keep
+  their scheme and host. The `url_template` used for grouping never has a
+  query string, and ids, UUIDs and long opaque tokens in the path become
+  `:id`, `:uuid`, `:hex` or `:token`.
 - **Clicks**: a selector (emails removed, ids and long numbers
   collapsed) and coordinates only. The element's text is never sent.
-- **Request and response bodies**: the request body of every reported
-  request and the response body of failed ones are sent, cut at 2 KB.
-  Only email addresses (`[email]`) and credit-card-shaped digit sequences
-  (`[cc]`) are scrubbed from them; any other field is sent as-is.
 - **Browser state on errors**: every error carries the page's cookies and
   `localStorage`. Token-named keys are redacted; other values are
-  email/card-scrubbed and truncated.
+  scrubbed and truncated.
 - **Error messages and manual breadcrumbs** are sent as you or the
   browser wrote them, without scrubbing.
 - **WebSocket frame contents** are NEVER captured. The SDK observes
@@ -168,6 +193,14 @@ init({
     captureWebSockets:  true,
     /** If true (the default), network capture reports successful requests too. Set false for failures only. */
     captureAllRequests: true,
+
+    // ── Network privacy (1.6.0 and later)
+    /** Which requests carry their (redacted) request body: 'failures' (default; status 0 or >= 400), 'all', or 'none'. */
+    captureRequestBodies: 'failures',
+    /** Requests whose URL matches are not captured at all. Strings match as a substring; RegExps are tested. */
+    ignoreUrls: ['/api/inbox/poll', /\/cdn-cgi\//],
+    /** Extra sensitive key names (case-insensitive, substring), on top of the built-in list. */
+    redactKeys: ['customerRef'],
 });
 ```
 

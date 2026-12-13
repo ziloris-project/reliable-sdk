@@ -154,13 +154,16 @@ pending changesets, and exit cleanly. Nothing publishes.
 ## Privacy
 
 Review what the SDK sends before you deploy it to customers. By default
-it reports every `fetch`/XHR with its headers and request body (up to
-2 KB; the response body too for failures), and attaches the page's
-cookies and `localStorage` to every error. Sensitive headers, query
-params and token-named keys are redacted, and emails and card numbers
-are scrubbed from strings, but other body fields are sent as-is.
+it reports every `fetch`/XHR with its headers, attaches the request and
+response bodies (up to 2 KB) to failed requests only, and attaches the
+page's cookies and `localStorage` to every error. From 1.6.0, values
+under sensitive keys (passwords, tokens, OTPs, session ids, phone
+numbers, card fields, …) in bodies, form fields, headers and query
+params are sent as `[redacted]`, socket.io frames included, and JWTs,
+emails and Luhn-valid card numbers are replaced anywhere in a string.
 WebSocket frame contents are never captured (counts and shape only).
-Set `captureAllRequests: false` and use `beforeSend` to send less. See
+Use `captureRequestBodies`, `ignoreUrls`, `redactKeys`,
+`captureAllRequests: false` and `beforeSend` to send less. See
 [`core/README.md#privacy`](./core/README.md#privacy) for the full
 list.
 

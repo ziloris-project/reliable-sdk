@@ -6,6 +6,11 @@
 // Browsers that lack keepalive fall back to a best-effort fetch that may or
 // may not survive — better than silently dropping.
 //
+// Browsers cap the bodies of in-flight keepalive requests at 64 KB per
+// page and reject a keepalive fetch past that. We track what we have in
+// flight and send a request without keepalive when it wouldn't fit, rather
+// than lose it.
+//
 // Retries: a single 500ms-delayed retry on network error or 5xx. We don't
 // retry 4xx — if the payload is malformed, a retry won't fix it.
 
@@ -17,6 +22,11 @@ export interface SendOptions {
     unloading?: boolean;
 }
 
+// Below the browsers' 64 KB, leaving room for anything else on the page
+// that uses keepalive (analytics beacons).
+const KEEPALIVE_BUDGET_BYTES = 48 * 1024;
+let keepaliveInFlight = 0;
+
 /** Resolves to the final response (null on a network error or unserialisable payload). */
 export async function sendEvent(
     config: ResolvedConfig,
@@ -27,7 +37,12 @@ export async function sendEvent(
     const body = safeStringify(event.payload);
     if (body === null) return null;
 
+    const size = byteLength(body);
+
     const attempt = async (): Promise<Response | null> => {
+        const keepalive = Boolean(opts.unloading)
+            && keepaliveInFlight + size <= KEEPALIVE_BUDGET_BYTES;
+        if (keepalive) keepaliveInFlight += size;
         try {
             return await fetch(url, {
                 method: 'POST',
@@ -36,12 +51,14 @@ export async function sendEvent(
                     'x-reliable-key': config.publicKey,
                 },
                 body,
-                keepalive: Boolean(opts.unloading),
+                keepalive,
                 credentials: 'omit',
                 mode: 'cors',
             });
         } catch {
             return null;
+        } finally {
+            if (keepalive) keepaliveInFlight -= size;
         }
     };
 
@@ -56,6 +73,10 @@ export async function sendEvent(
 function shouldRetry(res: Response | null): boolean {
     if (res === null) return true;
     return res.status >= 500 && res.status < 600;
+}
+
+function byteLength(s: string): number {
+    try { return new TextEncoder().encode(s).length; } catch { return s.length; }
 }
 
 function delay(ms: number): Promise<void> {

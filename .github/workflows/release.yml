@@ -22,9 +22,17 @@
 #      renders a verified attestation badge linking the artifact to this
 #      exact workflow run.
 #
-# Required secrets:
-#   - NPM_TOKEN — automation token from npmjs.com with publish access
-#     to the @reliableapp scope.
+# Auth: npm trusted publishing (OIDC) only. Each package on npmjs.com
+# trusts ziloris-project/reliable-sdk + release.yml; npm swaps the
+# workflow's GitHub OIDC token for a one-off publish credential. There is
+# deliberately NO npm token in this workflow: with NPM_TOKEN set,
+# changesets/action writes it to ~/.npmrc and npm can fall back to it,
+# so a leaked or 2FA-bypassing token would still be a way to publish.
+# A package without a trusted publisher on npmjs.com fails to publish
+# (E404) instead of silently using a token.
+#
+# Optional secrets:
+#   - CHANGESETS_PAT — lets the Version Packages PR trigger CI.
 #
 # Required permissions: id-token write (for provenance), contents write
 # (to push the Version Packages branch + tags), pull-requests write
@@ -75,8 +83,12 @@ jobs:
       # the GitHub OIDC trusted-publisher flow, which is what we
       # configured on npmjs.com. Without this upgrade the trusted
       # publisher is never consulted and we get E404.
+      # Pinned to a major so a future npm release can't change publish
+      # behaviour under us; 11.5.1 is the first with trusted publishing.
       - name: Upgrade npm to OIDC-capable version
-        run: npm install -g npm@latest
+        run: |
+          npm install -g npm@^11.5.1
+          npm --version
 
       - name: Install
         run: pnpm install --frozen-lockfile
@@ -103,12 +115,9 @@ jobs:
           # PRs trigger CI. Falls back to GITHUB_TOKEN if the secret
           # isn't set (publish-only flows still work in that case).
           GITHUB_TOKEN: ${{ secrets.CHANGESETS_PAT || secrets.GITHUB_TOKEN }}
-          # NPM_TOKEN is required by changesets/action for its env
-          # check, but the actual publish goes through OIDC trusted
-          # publisher (configured on npmjs.com per package). The token
-          # is no longer the publish auth path — it's a no-op as far
-          # as registry writes go.
-          NPM_TOKEN:    ${{ secrets.NPM_TOKEN }}
+          # No NPM_TOKEN on purpose (see the header): without it the
+          # action logs "using npm trusted publishing" and leaves
+          # ~/.npmrc alone, so OIDC is the only way to publish.
           # Provenance attaches a signed sigstore attestation linking
           # each artifact back to this exact workflow run. Visible as
           # a verified badge on npmjs.com.

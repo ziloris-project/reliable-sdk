@@ -1,12 +1,13 @@
 import { Command } from 'commander';
 import { sourcemapsUpload, type SourcemapsUploadOpts } from './commands/sourcemaps-upload.js';
+import pkg from '../package.json';
 
 const program = new Command();
 
 program
     .name('reliableapp-frontend')
     .description('Reliable frontend CLI — sourcemaps, releases, and other build-time uploads')
-    .version('1.0.5');
+    .version(pkg.version);
 
 const sourcemaps = program
     .command('sourcemaps')

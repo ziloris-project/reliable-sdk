@@ -62,9 +62,11 @@ pnpm changeset
 The interactive prompt asks for:
 
 - *Which packages changed?* Space-select. `@reliableapp/frontend-core`
-  and `@reliableapp/react` are linked, so picking one bumps both — but
-  still select both if both surfaces actually changed (more accurate
-  CHANGELOG attribution).
+  and `@reliableapp/react` are *linked*: picking one bumps only that
+  one, but when both are bumped in the same release they land on the
+  same version. `@reliableapp/react` depends on `^` the core version, so
+  a core-only patch reaches React users without a React release.
+  `@reliableapp/frontend-cli` is versioned on its own.
 - *Bump type?* `patch` for fixes, `minor` for new features, `major` for
   breaking API changes. When in doubt, `patch` — cheap insurance.
 - *Summary.* One line that lands in `CHANGELOG.md`. Write it for SDK
@@ -104,6 +106,13 @@ CI runs against this PR too (the workflow uses `CHANGESETS_PAT`, so
 the bot's PR isn't blocked by GitHub's bot-PR-no-CI rule). Review the
 version bumps + changelog, then merge.
 
+**Merge it promptly.** Nothing reaches npm until this PR is merged, but
+`main`, the READMEs and the website docs already describe the new
+behaviour. A Version PR left open is how 1.5.1 sat unpublished for 2.5
+months while the docs told users to upgrade to it. The
+`Stale release PR` workflow fails every day the Version PR has been
+open for more than 3 days, so GitHub emails about it.
+
 **5. Merge the Version PR → publish.**
 
 The Release workflow re-runs. With no pending changesets, it executes
@@ -119,15 +128,21 @@ not.)
 
 #### Auth model for the publish
 
+(Every package, `frontend-cli` included, needs a trusted publisher on
+npmjs.com: package → Settings → Trusted publishing → GitHub Actions,
+`ziloris-project` / `reliable-sdk` / `release.yml`. A package without
+one fails to publish; there is no token to fall back to.)
+
+
 The workflow does **not** use a long-lived npm token for publishing.
 Each publish call presents a fresh GitHub OIDC token to npm; npm
 verifies the `repository`, `workflow_ref`, and `environment` claims
 against the trusted publisher configured on each package
 (`ziloris-project/reliable-sdk` / `release.yml` / no environment). A
 mismatch — wrong fork, wrong branch, manually-triggered run — is
-rejected. `NPM_TOKEN` is still set as a workflow secret because
-`changesets/action` requires its env check, but it is no longer the
-authorization for the registry write.
+rejected. The workflow sets no `NPM_TOKEN`: changesets/action writes
+one to `~/.npmrc` whenever it is set, and npm could then fall back to
+it, so leaving it out makes OIDC the only way to publish.
 
 #### When to skip a changeset
 

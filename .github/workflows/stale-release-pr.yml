@@ -1,0 +1,42 @@
+# Fails while the changesets "Version Packages" PR has been open for
+# more than 3 days.
+#
+# Until that PR is merged nothing reaches npm, but main and the docs
+# already describe the new behaviour. 1.5.1 sat unmerged for 2.5 months
+# this way. A failing scheduled run makes GitHub email the person who
+# last changed this workflow's schedule, and shows red in Actions.
+
+name: Stale release PR
+
+on:
+  schedule:
+    - cron: '30 3 * * *'   # daily, 09:00 IST
+  workflow_dispatch:
+
+permissions:
+  pull-requests: read
+
+jobs:
+  check:
+    name: Version Packages PR is not stale
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check age of the open Version Packages PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAX_DAYS: 3
+        run: |
+          pr=$(gh pr list -R "$GITHUB_REPOSITORY" --head changeset-release/main --state open \
+                 --json number,createdAt,url --jq '.[0] // empty')
+          if [ -z "$pr" ]; then
+            echo "No open Version Packages PR."
+            exit 0
+          fi
+          url=$(jq -r .url <<<"$pr")
+          created=$(jq -r .createdAt <<<"$pr")
+          age_days=$(( ( $(date +%s) - $(date -d "$created" +%s) ) / 86400 ))
+          echo "Version Packages PR $url has been open for $age_days day(s)."
+          if [ "$age_days" -gt "$MAX_DAYS" ]; then
+            echo "::error::Unreleased changes: $url has been open for $age_days days. Merge it to publish to npm, or close it if the release is not wanted."
+            exit 1
+          fi

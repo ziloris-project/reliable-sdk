@@ -51,6 +51,7 @@
         "build": "tsup",
         "dev": "tsup --watch",
         "typecheck": "tsc --noEmit",
+        "test": "node --import ./src/test-support/register.mjs --test \"src/**/*.test.ts\"",
         "clean": "rm -rf dist"
     },
     "publishConfig": {

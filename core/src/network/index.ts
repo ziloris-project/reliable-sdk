@@ -1,27 +1,32 @@
 // Network capture — monkey-patch fetch and XMLHttpRequest.
 //
-// By default only failures are reported (status >= 400 or network error).
-// Set `captureAllRequests: true` in config to report every request.
+// Every request is reported by default (`captureAllRequests: true`); set it
+// to false to report failures only (status >= 400 or network error).
 //
 // Self-ignore: requests to the ingest endpoint are always skipped to
-// prevent infinite loops (SDK reporting its own reporting).
+// prevent infinite loops (SDK reporting its own reporting). Requests
+// matching `ignoreUrls` are skipped the same way.
 //
 // Each captured event carries:
-//   • timing breakdown (dns/connect/ttfb/download) from PerformanceResourceTiming
+//   • timing breakdown (dns/connect/ttfb/download) from PerformanceResourceTiming,
+//     or nulls when the browser hides it (cross-origin without Timing-Allow-Origin)
 //   • request + response headers (sensitive header values redacted)
-//   • request body (always captured when present, capped + scrubbed)
-//   • response body (only for failed requests, capped + scrubbed)
-//   • url_template — a normalized path with numeric/UUID segments → ":id"
+//   • request body, per `captureRequestBodies` (default: failed requests only),
+//     redacted (see scrub) and capped at 2 KB
+//   • response body (only for failed requests), redacted and capped
+//   • url_template — the path with ids/tokens collapsed and no query string
 
 import type { SdkContext } from '../context';
 import { markNetworkStart } from '../activity';
 import { getCurrentPath } from '../navigation';
 import { triggerReplayFlush } from '../replay';
-import { scrubUrl, scrubHeaders, scrubString } from '../scrub';
+import { isIgnoredUrl } from '../config';
+import { scrubUrl, scrubHeaders, scrubBody, urlTemplate } from '../scrub';
 import { uuid } from '../util/uuid';
-import { nowIso } from '../util/now';
 
-const BODY_MAX_BYTES = 2048;
+// Raw bodies larger than this aren't kept for redaction (only their size
+// is reported); redaction parses the body, which costs main-thread time.
+const RAW_BODY_MAX_CHARS = 512 * 1024;
 
 let teardown: (() => void) | null = null;
 
@@ -46,9 +51,18 @@ export function initNetwork(ctx: SdkContext): void {
         return safeHost(url) === endpointHost;
     }
 
-    function shouldReport(status: number, failed: boolean): boolean {
-        if (config.captureAllRequests) return true;
-        return failed || status >= 400;
+    function skip(url: string): boolean {
+        return isSelf(url) || isIgnoredUrl(config, url);
+    }
+
+    function shouldReport(failed: boolean): boolean {
+        return config.captureAllRequests || failed;
+    }
+
+    function attachRequestBody(failed: boolean): boolean {
+        if (config.captureRequestBodies === 'all') return true;
+        if (config.captureRequestBodies === 'none') return false;
+        return failed;
     }
 
     function noteNetwork(url: string, status: number, eventUuid: string): void {
@@ -65,16 +79,19 @@ export function initNetwork(ctx: SdkContext): void {
         timing: RequestTiming | null,
         requestHeaders: Record<string, string>,
         responseHeaders: Record<string, string>,
-        requestBody: string | null,
+        rawRequestBody: string | null,
         responseBody: string | null,
         requestSize: number | null,
         responseSize: number | null,
     ): void {
         const failed = status === 0 || status >= 400;
+        if (!shouldReport(failed)) return;
+
+        // Only requests that are actually sent are offered to the errors
+        // module for correlation, so an error never points at a network
+        // event uuid the backend doesn't have.
         const eventUuid = uuid();
         noteNetwork(rawUrl, status, eventUuid);
-
-        if (!shouldReport(status, failed)) return;
 
         const path = getCurrentPath() || location.pathname;
         const safeUrl = scrubUrl(rawUrl);
@@ -92,16 +109,19 @@ export function initNetwork(ctx: SdkContext): void {
             download_ms: timing?.download ?? null,
             request_headers: requestHeaders,
             response_headers: responseHeaders,
-            request_body: requestBody,
-            response_body: responseBody,
+            request_body: attachRequestBody(failed) ? scrubBody(rawRequestBody) : null,
+            response_body: failed ? scrubBody(responseBody) : null,
             request_size: requestSize,
             response_size: responseSize,
             path,
             occurred_at: new Date(startedAt).toISOString(),
         });
 
-        // Trigger replay flush on network failures.
-        if (failed) {
+        // Replay upload on network failures that point at a real problem:
+        // no response at all (status 0) or a server error. 4xx responses
+        // (expired auth, validation) are routine and would use up the
+        // replay budget that errors need.
+        if (status === 0 || status >= 500) {
             triggerReplayFlush(ctx, eventUuid);
         }
 
@@ -123,12 +143,12 @@ export function initNetwork(ctx: SdkContext): void {
                 : input.url;
         const method = (init?.method ?? (typeof input === 'object' && 'method' in input ? (input as Request).method : null) ?? 'GET');
 
-        if (isSelf(url)) return origFetch.call(window, input, init);
+        if (skip(url)) return origFetch.call(window, input, init);
         markNetworkStart();
 
         const reqHeaders = scrubHeaders(readHeaders(init?.headers));
-        const reqBody = truncateBody(readBody(init?.body));
-        const reqSize = reqBody ? byteLength(reqBody) : null;
+        const reqSize = bodySize(init?.body);
+        const reqBody = config.captureRequestBodies === 'none' ? null : readBody(init?.body);
 
         const startPerf = performance.now();
         const startWall = Date.now();
@@ -145,7 +165,7 @@ export function initNetwork(ctx: SdkContext): void {
             let respBody: string | null = null;
             if (failed) {
                 try {
-                    respBody = truncateBody(await res.clone().text());
+                    respBody = capRaw(await res.clone().text());
                 } catch { /* body may have been locked or errored; skip. */ }
             }
 
@@ -191,12 +211,14 @@ export function initNetwork(ctx: SdkContext): void {
         const url = meta.__rl_url ?? '';
         const method = meta.__rl_method ?? 'GET';
 
-        if (isSelf(url)) return origSend.call(this, body);
+        if (skip(url)) return origSend.call(this, body);
         markNetworkStart();
 
         const reqHeaders = scrubHeaders(meta.__rl_reqHeaders ?? {});
-        const reqBody = truncateBody(readBody(body as BodyInit | null | undefined));
-        const reqSize = reqBody ? byteLength(reqBody) : null;
+        const reqSize = bodySize(body as BodyInit | null | undefined);
+        const reqBody = config.captureRequestBodies === 'none'
+            ? null
+            : readBody(body as BodyInit | null | undefined);
 
         const startPerf = performance.now();
         const startWall = Date.now();
@@ -211,7 +233,7 @@ export function initNetwork(ctx: SdkContext): void {
             if (failed) {
                 try {
                     const text = typeof meta.responseText === 'string' ? meta.responseText : null;
-                    respBody = truncateBody(text);
+                    respBody = capRaw(text);
                 } catch { /* accessing responseText on non-text responseType throws. */ }
             }
 
@@ -304,35 +326,51 @@ function readHeaders(
     return out;
 }
 
+/** Raw request body as text, unredacted: redaction (scrubBody) happens
+ *  only if the body is attached to an event. */
 function readBody(body: BodyInit | null | undefined): string | null {
     if (body == null) return null;
     try {
-        if (typeof body === 'string') return body;
-        if (body instanceof URLSearchParams) return body.toString();
+        if (typeof body === 'string') return capRaw(body);
+        if (body instanceof URLSearchParams) return capRaw(body.toString());
         if (body instanceof FormData) {
-            // FormData is multipart — summarize entries rather than sending raw.
+            // FormData is multipart — summarize entries as a form-encoded
+            // string (files as [file]) so field-name redaction applies.
             const parts: string[] = [];
             body.forEach((v, k) => {
-                parts.push(`${k}=${typeof v === 'string' ? v : '[file]'}`);
+                const value = typeof v === 'string' ? encodeURIComponent(v) : '[file]';
+                parts.push(`${encodeURIComponent(k)}=${value}`);
             });
-            return parts.join('&');
+            return capRaw(parts.join('&'));
         }
         if (body instanceof Blob) return `[blob ${body.size}B]`;
         if (body instanceof ArrayBuffer) return `[binary ${body.byteLength}B]`;
+        if (ArrayBuffer.isView(body)) return `[binary ${body.byteLength}B]`;
     } catch { /* unreadable */ }
     return null;
 }
 
-function truncateBody(s: string | null | undefined): string | null {
+/** Drop bodies too large to redact cheaply. */
+function capRaw(s: string | null | undefined): string | null {
     if (s == null) return null;
-    const scrubbed = scrubString(s);
-    if (byteLength(scrubbed) <= BODY_MAX_BYTES) return scrubbed;
-    // Truncate on char boundary; signal truncation so the UI can render "…"
-    return scrubbed.slice(0, BODY_MAX_BYTES) + '…[truncated]';
+    return s.length > RAW_BODY_MAX_CHARS ? `[body ${s.length} chars, not captured]` : s;
+}
+
+/** Request size in bytes, from the raw body (before any redaction). */
+function bodySize(body: BodyInit | null | undefined): number | null {
+    if (body == null) return null;
+    try {
+        if (typeof body === 'string') return byteLength(body);
+        if (body instanceof URLSearchParams) return byteLength(body.toString());
+        if (body instanceof Blob) return body.size;
+        if (body instanceof ArrayBuffer) return body.byteLength;
+        if (ArrayBuffer.isView(body)) return body.byteLength;
+    } catch { /* unreadable */ }
+    return null;
 }
 
 function byteLength(s: string): number {
-    try { return new Blob([s]).size; } catch { return s.length; }
+    try { return new TextEncoder().encode(s).length; } catch { return s.length; }
 }
 
 function parseRawResponseHeaders(raw: string): Record<string, string> {
@@ -354,13 +392,19 @@ function resolveResourceTiming(
     finishedAtPerf: number,
 ): RequestTiming | null {
     try {
+        // Resource Timing entries are named by the absolute URL; the app
+        // usually calls fetch('/api/x').
+        const absolute = new URL(url, location.href).href;
         const entries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
         // Walk newest-to-oldest; first match that overlaps our window wins.
         for (let i = entries.length - 1; i >= 0; i--) {
             const e = entries[i]!;
-            if (e.name !== url) continue;
+            if (e.name !== absolute) continue;
             if (e.startTime < startedAtPerf - 50) continue;
             if (e.responseEnd > finishedAtPerf + 50) continue;
+            // Cross-origin without Timing-Allow-Origin: the detailed fields
+            // are zeroed, and responseEnd - 0 would read as the page's age.
+            if (!(e.responseStart > 0) || !(e.requestStart > 0)) return null;
             return {
                 dns:      Math.max(0, Math.round(e.domainLookupEnd - e.domainLookupStart)),
                 connect:  Math.max(0, Math.round(e.connectEnd      - e.connectStart)),
@@ -370,23 +414,4 @@ function resolveResourceTiming(
         }
     } catch { /* Resource Timing API not available */ }
     return null;
-}
-
-/** Collapse numeric / UUID / long hex segments so the backend can group
- *  `/users/42` and `/users/99` under `/users/:id`. Keep the rest intact. */
-function urlTemplate(url: string): string {
-    try {
-        const isRelative = !/^https?:\/\//i.test(url);
-        const u = new URL(url, isRelative ? 'http://_placeholder_/' : undefined);
-        const segs = u.pathname.split('/').map((seg) => {
-            if (!seg) return seg;
-            if (/^\d+$/.test(seg)) return ':id';
-            if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return ':uuid';
-            if (/^[0-9a-f]{24,}$/i.test(seg)) return ':hex';
-            return seg;
-        });
-        return segs.join('/');
-    } catch {
-        return url;
-    }
 }

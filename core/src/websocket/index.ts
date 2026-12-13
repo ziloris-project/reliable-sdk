@@ -16,24 +16,49 @@
 //   • `captureException` — abnormal close, post-open `error` events,
 //      sending on a CLOSING/CLOSED socket. Errors are NOT duplicated
 //      onto the `/websocket` summary's error_count above 1 if the same
-//      close already counted.
+//      close already counted. These errors are never correlated with an
+//      HTTP request (no network_event_uuid, no api_response trigger).
+//
+// Clean closes: 1000 (normal), 1001 (going away) and 1005 (no status: what
+// a client-side `ws.close()` with no code produces, e.g. socket.io's
+// `disconnect()`) are not errors: had_error is false and nothing is reported.
+//
+// URLs: `url` keeps scheme and host (ws:// / wss://) with sensitive query
+// params redacted; `url_template` is scheme + host + normalised path and
+// never contains the query string.
+//
+// reconnect_count: how many times this tab opened a connection to the same
+// url_template in the RECONNECT_WINDOW_MS (5 minutes) before this one. 0 is
+// the first connection. A connection with reconnect_count >= 4 is the fifth
+// open within 5 minutes: a reconnect storm, including slow loops such as a
+// socket dying and reconnecting once a minute.
+//
+// Cross-tab: tabs of one browser share a session, and a network drop or
+// server restart kills every tab's socket in the same instant. The error for
+// one URL + reason is reported by one tab only (Web Locks), so a session does
+// not get N identical errors from N tabs. Each tab still emits its own
+// `/websocket` lifecycle row.
 
 import type { SdkContext } from '../context';
-import { captureException } from '../errors';
+import { captureException, type InternalCaptureOptions } from '../errors';
 import { getCurrentPath } from '../navigation';
 import { scrubUrl } from '../scrub';
 import { nowIso } from '../util/now';
 import { uuid } from '../util/uuid';
 import { SessionAggregator } from './sketches';
 
-/** Sliding window for reconnect storm detection — same template within Ns. */
-const RECONNECT_WINDOW_MS = 30_000;
+/** Sliding window for reconnect storm detection — same template within it. */
+const RECONNECT_WINDOW_MS = 5 * 60_000;
 
 /** Trim ring buffer of recent opens once it exceeds this. */
-const RECONNECT_HISTORY_MAX = 50;
+const RECONNECT_HISTORY_MAX = 200;
 
-/** Clean close codes — 1000 normal, 1001 going away (navigation). */
-const CLEAN_CLOSE_CODES = new Set([1000, 1001]);
+/** Clean close codes — 1000 normal, 1001 going away (navigation),
+ *  1005 no status code (client-side close() without a code). */
+const CLEAN_CLOSE_CODES = new Set([1000, 1001, 1005]);
+
+/** Same window the errors module de-dups in; one tab reports per window. */
+const CROSS_TAB_DEDUP_MS = 5_000;
 
 let teardown: (() => void) | null = null;
 
@@ -48,8 +73,8 @@ export function initWebSocket(ctx: SdkContext): void {
     const OrigWS = window.WebSocket;
 
     // Per-template ring buffer of recent open timestamps. A connection's
-    // reconnect_count = number of opens to the same template within the
-    // 30s window. Backoff broken? You'll see >3.
+    // reconnect_count = number of earlier opens to the same template within
+    // the 5-minute window. >= 4 (5 opens) is a storm.
     const recentOpens: RecentOpen[] = [];
 
     function recordOpen(template: string): number {
@@ -88,7 +113,7 @@ export function initWebSocket(ctx: SdkContext): void {
         protocols?: string | string[],
     ): WebSocket {
         const rawUrl = typeof url === 'string' ? url : url.href;
-        const safeUrl = scrubUrl(rawUrl);
+        const safeUrl = scrubWsUrl(rawUrl);
         const template = urlTemplate(safeUrl);
         const protocolsArr: string[] = protocols == null
             ? []
@@ -205,7 +230,7 @@ export function initWebSocket(ctx: SdkContext): void {
             // We only know "something errored" — the WebSocket spec hides
             // the underlying network detail. Report with the URL so the
             // backend can group by endpoint.
-            captureException(new Error(`WebSocket error: ${safeUrl}`), {
+            reportWsError(`WebSocket error: ${safeUrl}`, {
                 severity: 'medium',
                 tags: { source: 'websocket', ws_url: safeUrl, ws_uuid: connUuid },
             });
@@ -225,9 +250,9 @@ export function initWebSocket(ctx: SdkContext): void {
             const hadError = meta.errorCount > 0 || (closeCode != null && !cleanClose);
 
             if (closeCode != null && !cleanClose && meta.errorCount === 0) {
-                captureException(new Error(
+                reportWsError(
                     `WebSocket closed abnormally (code ${closeCode}${ev.reason ? `: ${ev.reason}` : ''}): ${safeUrl}`,
-                ), {
+                {
                     severity: 'medium',
                     tags: { source: 'websocket', ws_url: safeUrl, ws_uuid: connUuid, close_code: closeCode },
                 });
@@ -243,7 +268,7 @@ export function initWebSocket(ctx: SdkContext): void {
         ws.send = function patchedSend(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
             if (ws.readyState === OrigWS.CLOSING || ws.readyState === OrigWS.CLOSED) {
                 meta.errorCount++;
-                captureException(new Error(`WebSocket.send() on closed connection: ${safeUrl}`), {
+                reportWsError(`WebSocket.send() on closed connection: ${safeUrl}`, {
                     severity: 'low',
                     tags: { source: 'websocket', ws_url: safeUrl, ws_uuid: connUuid, ready_state: ws.readyState },
                 });
@@ -287,6 +312,67 @@ export function destroyWebSocket(): void {
 
 // ── helpers ─────────────────────────────────────────────────────────────
 
+interface LockManagerLike {
+    request(
+        name: string,
+        options: { ifAvailable: boolean },
+        callback: (lock: unknown) => Promise<void> | void,
+    ): Promise<unknown>;
+}
+
+function lockManager(): LockManagerLike | null {
+    if (typeof navigator === 'undefined') return null;
+    const locks = (navigator as Navigator & { locks?: LockManagerLike }).locks;
+    return locks && typeof locks.request === 'function' ? locks : null;
+}
+
+/**
+ * Report a WebSocket error, once per browser for the same message within
+ * CROSS_TAB_DEDUP_MS. The error is created here (synchronously) so its stack
+ * and fingerprint match whichever tab wins. Without Web Locks support every
+ * tab reports, as before.
+ */
+function reportWsError(message: string, options: InternalCaptureOptions): void {
+    const error = new Error(message);
+    const opts: InternalCaptureOptions = { ...options, correlateNetwork: false };
+    const locks = lockManager();
+    if (!locks) {
+        captureException(error, opts);
+        return;
+    }
+    try {
+        void locks.request(`reliable:ws-error:${message}`, { ifAvailable: true }, (lock) => {
+            if (!lock) return; // another tab is reporting this one
+            captureException(error, opts);
+            // Hold the lock for the de-dup window so tabs that fire a few ms
+            // later see it taken.
+            return new Promise<void>((resolve) => setTimeout(resolve, CROSS_TAB_DEDUP_MS));
+        }).catch(() => captureException(error, opts));
+    } catch {
+        captureException(error, opts);
+    }
+}
+
+/**
+ * Scrub a WebSocket URL keeping scheme and host. The shared scrubUrl() only
+ * treats http(s) as absolute, so map ws → http and wss → https around it.
+ * Like `new WebSocket()` itself, a relative URL resolves against the page
+ * and an http(s) URL means ws(s).
+ */
+export function scrubWsUrl(raw: string): string {
+    let abs: URL;
+    try {
+        abs = new URL(raw, typeof location !== 'undefined' ? location.href : undefined);
+    } catch {
+        return scrubUrl(raw);
+    }
+    const p = abs.protocol;
+    if (p !== 'ws:' && p !== 'wss:' && p !== 'http:' && p !== 'https:') return scrubUrl(raw);
+    const secure = p === 'wss:' || p === 'https:';
+    abs.protocol = secure ? 'https:' : 'http:';
+    return scrubUrl(abs.href).replace(/^https?:/i, secure ? 'wss:' : 'ws:');
+}
+
 function sizeOfMessage(data: unknown): number {
     if (data == null) return 0;
     try {
@@ -298,19 +384,36 @@ function sizeOfMessage(data: unknown): number {
     return 0;
 }
 
-/** Same logic as network/index.ts urlTemplate but for ws:// / wss://. */
-function urlTemplate(url: string): string {
+const UUID_SEG = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PREFIXED_UUID_SEG = /^([A-Za-z][A-Za-z0-9]*_)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A long opaque segment: 16+ chars mixing letters and digits, or base64url. */
+function isTokenSegment(seg: string): boolean {
+    if (seg.length < 16 || !/^[A-Za-z0-9_\-]+$/.test(seg)) return false;
+    return /[A-Za-z]/.test(seg) && /\d/.test(seg);
+}
+
+/**
+ * Template for a ws:// / wss:// URL: scheme + host + path with ids
+ * collapsed. Never contains the query string or fragment. Mirrors the
+ * network module's urlTemplate rules.
+ */
+export function urlTemplate(url: string): string {
     try {
         const u = new URL(url);
         const segs = u.pathname.split('/').map((seg) => {
             if (!seg) return seg;
             if (/^\d+$/.test(seg)) return ':id';
-            if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return ':uuid';
+            if (UUID_SEG.test(seg)) return ':uuid';
+            const prefixed = PREFIXED_UUID_SEG.exec(seg);
+            if (prefixed) return `${prefixed[1]}:id`;
             if (/^[0-9a-f]{24,}$/i.test(seg)) return ':hex';
+            if (isTokenSegment(seg)) return ':token';
             return seg;
         });
         return `${u.protocol}//${u.host}${segs.join('/')}`;
     } catch {
-        return url;
+        // Not parseable: at least never keep the query string or fragment.
+        return url.split(/[?#]/)[0] ?? url;
     }
 }

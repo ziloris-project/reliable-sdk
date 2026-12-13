@@ -13,18 +13,13 @@
 // whatever its key is called: that is what session ids and signed cookies
 // look like, and a debugging view loses nothing by not showing them.
 
-import { scrubString } from '../scrub';
+import { scrubString, SENSITIVE_KEY_RE } from '../scrub';
 
-/** C1 sensitive-key pattern (case-insensitive). Keep identical to the
- *  network scrubber and reliable-node's src/lib/redact.ts. */
-export const SENSITIVE_KEY_RE =
-    /pass(word|wd|phrase)?|pwd|secret|token|otp|auth|api[-_]?key|session|cookie|signature|sig$|turnstile|captcha|credential|private[-_]?key|phone|mobile|msisdn|ssn|cvv|cvc|card[-_]?number|iban|pin$/i;
+export { SENSITIVE_KEY_RE };
 
 /** Cookie / storage names that carry a session id or a signed payload. */
 const SIGNED_NAME_RE =
     /^fbsr_|^fbs_|^__host-|^__secure-|sess(id)?$|^sid$|[._-]sid$|^jsessionid$|^phpsessid$|^asp\.net_sessionid$|csrf|xsrf|jwt|bearer/i;
-
-const JWT_RE = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g;
 
 /** One opaque token: 32+ chars of base64/base64url/hex/percent-encoding with
  *  letters and digits mixed (a signed cookie, a session id). UUIDs are ids,
@@ -61,7 +56,7 @@ function looksOpaque(value: string): boolean {
 /** C1 value patterns on a free string. */
 export function scrubValueString(value: string): string {
     if (!value) return value;
-    return scrubString(value.replace(JWT_RE, '[jwt]'));
+    return scrubString(value); // C1: JWT, email, Luhn-checked cards
 }
 
 function walk(node: unknown, extraKeys: readonly string[], depth: number): unknown {

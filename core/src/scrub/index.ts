@@ -361,6 +361,7 @@ const SENSITIVE_HEADERS = new Set([
     'x-session-token',
     'x-access-token',
     'x-refresh-token',
+    'x-file-name',
 ]);
 
 /**

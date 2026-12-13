@@ -9,16 +9,27 @@
 // captureMessage → captureNormalizedError (5s window per fingerprint),
 // so logging the same message in a loop doesn't flood the backend.
 //
+// Captures are sent with `source: 'console'` (not 'manual'), so the backend
+// can tell console output from messages the app reported on purpose.
+//
 // Safety: the SDK's own logger captures console.* references at init time
 // (see util/log.ts) and bypasses these patched versions, so internal
-// warnings don't feedback-loop into captureMessage.
+// warnings don't feedback-loop into captureMessage. As a second guard, any
+// call whose first argument starts with the SDK's "[reliable]" prefix is
+// passed through uncaptured (e.g. a second copy of the SDK on the page whose
+// logger bound this patched console).
 
 import type { SdkContext } from '../context';
-import { captureMessage } from '../errors';
+import { captureConsoleMessage } from '../errors';
 
 let teardown: (() => void) | null = null;
 
 const MESSAGE_MAX = 2000;
+const SDK_PREFIX = '[reliable]';
+
+function isSdkLog(args: unknown[]): boolean {
+    return typeof args[0] === 'string' && args[0].startsWith(SDK_PREFIX);
+}
 
 export function initConsole(ctx: SdkContext): void {
     if (teardown) return;
@@ -29,14 +40,14 @@ export function initConsole(ctx: SdkContext): void {
 
     console.error = function patchedError(...args: unknown[]): void {
         try {
-            captureMessage(formatArgs(args), { severity: 'medium' });
+            if (!isSdkLog(args)) captureConsoleMessage(formatArgs(args), 'medium');
         } catch { /* never let capture break the user's console call */ }
         return origError.apply(console, args);
     };
 
     console.warn = function patchedWarn(...args: unknown[]): void {
         try {
-            captureMessage(formatArgs(args), { severity: 'low' });
+            if (!isSdkLog(args)) captureConsoleMessage(formatArgs(args), 'low');
         } catch { /* never let capture break the user's console call */ }
         return origWarn.apply(console, args);
     };

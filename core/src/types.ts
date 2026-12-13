@@ -35,6 +35,16 @@ export interface UserIdentity {
 }
 
 /**
+ * Which request bodies network capture attaches.
+ * - `'failures'` (default): only for failed requests (network error or status >= 400).
+ * - `'all'`: for every reported request.
+ * - `'none'`: never.
+ * Bodies are always redacted (sensitive keys, JWTs, emails, card numbers)
+ * and cut at 2 KB. Response bodies are only ever sent for failures.
+ */
+export type CaptureRequestBodies = 'failures' | 'all' | 'none';
+
+/**
  * User-facing SDK config. All fields except `publicKey` are optional.
  * Feature capture flags default to `true`; the server-side project config
  * is authoritative and can disable features remotely.
@@ -52,8 +62,27 @@ export interface ReliableConfig {
     captureNetwork?: boolean;
     captureClicks?: boolean;
     captureNavigation?: boolean;
-    /** If true, network capture reports all requests, not just failures. */
+    /** If true (default), network capture reports all requests, not just failures. */
     captureAllRequests?: boolean;
+    /**
+     * Which requests get their request body attached. Defaults to
+     * `'failures'`: only failed requests (status 0 or >= 400). Since 1.6.0;
+     * 1.5.x sent the body of every reported request.
+     */
+    captureRequestBodies?: CaptureRequestBodies;
+    /**
+     * Requests whose URL matches are not captured at all (no event, no
+     * replay trigger, no error correlation). A string matches as a
+     * substring of the URL; a RegExp is tested against it.
+     */
+    ignoreUrls?: Array<string | RegExp>;
+    /**
+     * Extra sensitive key names, added to the built-in list (password,
+     * token, secret, otp, auth, session, cookie, phone, …). A value under a
+     * matching JSON key, form field, query param or header is sent as
+     * `[redacted]`. Matching is case-insensitive and by substring.
+     */
+    redactKeys?: string[];
     captureReplay?: boolean;
     /** If true, console.error and console.warn are captured as messages. */
     captureConsole?: boolean;

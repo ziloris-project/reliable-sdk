@@ -10,7 +10,8 @@
 //   • LCP : elementTag, elementSelector, url, resourceLoadDelay,
 //           resourceLoadDuration, elementRenderDelay, timeToFirstByte
 //   • CLS : largestShiftTarget, largestShiftValue, largestShiftTime,
-//           loadState, sources (up to 5 {target, value})
+//           loadState, sources (up to 5 {target, value}; value is the
+//           layout-shift score of the shift they moved in)
 //   • INP : interactionTarget, interactionType ('pointer'|'keyboard'),
 //           inputDelay, processingDuration, presentationDelay, loadState
 //   • FCP : loadState, timeToFirstByte
@@ -31,6 +32,18 @@ import { nowIso } from '../util/now';
 
 type MetricName = 'lcp' | 'cls' | 'inp' | 'fcp' | 'ttfb';
 
+// Values past these are measurement artefacts (a tab left in the
+// background for hours, a frozen clock), not user experience. Sending them
+// skews percentiles and can overflow the backend's numeric column.
+const MAX_TIME_METRIC_MS = 10 * 60 * 1000;
+const MAX_CLS = 10;
+
+/** True when a metric value is worth sending. */
+export function isPlausibleVital(name: MetricName, value: number): boolean {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return false;
+    return name === 'cls' ? value <= MAX_CLS : value <= MAX_TIME_METRIC_MS;
+}
+
 export function initVitals(ctx: SdkContext): void {
     if (typeof window === 'undefined') return;
 
@@ -44,6 +57,10 @@ export function initVitals(ctx: SdkContext): void {
         rating: 'good' | 'needs-improvement' | 'needs_improvement' | 'poor',
         attribution: Record<string, unknown>,
     ): void {
+        if (!isPlausibleVital(name, value)) {
+            logger.debug('vital dropped (out of range)', name, value);
+            return;
+        }
         const path = getCurrentPath() || location.pathname;
         const normalizedRating = rating === 'needs-improvement' ? 'needs_improvement' : rating;
         logger.debug('vital', name, value, normalizedRating, path);
@@ -77,11 +94,15 @@ export function initVitals(ctx: SdkContext): void {
 
     onCLS((m: CLSMetricWithAttribution) => {
         const a = m.attribution;
+        // The browser scores a layout shift as a whole; its sources (the
+        // elements that moved) have no score of their own. Each source
+        // carries the score of the shift it took part in.
+        const shiftScore = round4(a.largestShiftEntry?.value ?? a.largestShiftValue ?? 0);
         const sources = (a.largestShiftEntry?.sources ?? [])
             .slice(0, 5)
             .map((s) => ({
                 target: nodeSelector(s.node) ?? null,
-                value: round4(shiftValue(s)),
+                value: shiftScore,
             }));
         emit('cls', m.value, m.rating, {
             largestShiftTarget: a.largestShiftTarget ?? null,
@@ -128,21 +149,10 @@ export function initVitals(ctx: SdkContext): void {
 // ── helpers ─────────────────────────────────────────────────────────────
 
 function round(n: number | undefined | null): number {
-    return n == null ? 0 : Math.round(n);
+    return n == null || !Number.isFinite(n) ? 0 : Math.round(n);
 }
 function round4(n: number | undefined | null): number {
-    return n == null ? 0 : Math.round(n * 10000) / 10000;
-}
-
-// A CLS source's "value" isn't exposed directly — estimate from the rect
-// delta. This is close enough for attribution display.
-function shiftValue(s: LayoutShiftAttribution): number {
-    const prev = s.previousRect;
-    const curr = s.currentRect;
-    if (!prev || !curr) return 0;
-    const dx = Math.abs(prev.x - curr.x);
-    const dy = Math.abs(prev.y - curr.y);
-    return Math.max(dx, dy);
+    return n == null || !Number.isFinite(n) ? 0 : Math.round(n * 10000) / 10000;
 }
 
 function nodeSelector(node: Node | undefined | null): string | null {

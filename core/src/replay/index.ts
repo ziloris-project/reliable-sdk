@@ -4,6 +4,20 @@
 // events. After the initial flush, continues recording for 10s
 // post-incident and PATCHes the chunk with the extended buffer.
 //
+// Triggers and priority:
+//   • 'error'  — a JS error, unhandled rejection, React crash or a manual
+//                captureException/captureMessage. Always uploads, even inside
+//                the 10s gap after a network/click upload; that pending
+//                chunk's extension is dropped, since the error chunk covers
+//                the same seconds. Only a previous ERROR upload within 10s
+//                suppresses it (that chunk plus its extension already spans
+//                this moment).
+//   • 'signal' — dead/rage clicks, network failures, console.error and
+//                WebSocket errors. Subject to the 10s gap.
+//   • network failures trigger only for status 0 and >= 500: a 4xx is the
+//     server answering as designed (expired auth, validation), not an
+//     incident worth a recording.
+//
 // Flow:
 //   1. rrweb.record() streams DOM events into a memory batch, with a fresh
 //      full snapshot every 30s while the page changes (snapshots.ts)
@@ -27,6 +41,7 @@ import { deflate } from 'pako';
 import type { SdkContext } from '../context';
 import { writeEvents, pruneEvents, readEvents, type StoredEvent } from './idb';
 import { CHECKOUT_EVERY_MS, fromLastSnapshot, trimToSnapshot } from './snapshots';
+import { getRecentNetwork } from '../network';
 import { uuid } from '../util/uuid';
 
 const WINDOW_MS = 60_000;          // 60s pre-incident
@@ -34,6 +49,18 @@ const POST_INCIDENT_MS = 10_000;   // 10s after trigger
 const BATCH_INTERVAL_MS = 500;     // IDB write cadence
 const MIN_FLUSH_GAP_MS = 10_000;   // Don't flush same window twice within 10s
 const MAX_PAYLOAD_BYTES = 5 * 1024 * 1024; // 5MB compressed limit
+
+// The replay POST can reach the backend before the queued /sessions upsert
+// (fresh session, error right after load). The backend answers 400 "Unknown
+// session"; retry after pushing the queue, with bounded backoff (~15s total).
+const UNKNOWN_SESSION_RETRY_DELAYS_MS = [2_000, 5_000, 8_000];
+
+export type ReplayTriggerPriority = 'error' | 'signal';
+
+interface PendingExtension {
+    timer: ReturnType<typeof setTimeout>;
+    priority: ReplayTriggerPriority;
+}
 
 // How far back a flush looks for the snapshot its window starts from, and
 // so how long events are kept: the window, the post-incident extension,
@@ -73,8 +100,10 @@ export function initReplay(ctx: SdkContext): void {
     const memBatch: StoredEvent[] = [];
     let recording = true;
     let lastFlushTime = 0;
-    let pendingChunkUuid: string | null = null;
-    let postIncidentTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastFlushPriority: ReplayTriggerPriority = 'signal';
+    // Post-incident extensions still to send, per chunk. One slot per chunk
+    // so a second upload never cancels the first chunk's extension.
+    const pendingExtensions = new Map<string, PendingExtension>();
 
     const stopRrweb = record({
         emit(event) {
@@ -159,16 +188,18 @@ export function initReplay(ctx: SdkContext): void {
         return btoa(binary);
     }
 
-    async function flushInitial(triggerEventUuid: string): Promise<void> {
+    async function flushInitial(triggerEventUuid: string, priority: ReplayTriggerPriority): Promise<void> {
         // Dark sessions (lost the sample roll, or sampled out by the project
         // setting) send nothing else, and replays are no exception.
         if (!session.current().sampled) return;
         const now = Date.now();
-        if (now - lastFlushTime < MIN_FLUSH_GAP_MS) {
+        if (now - lastFlushTime < MIN_FLUSH_GAP_MS
+            && !(priority === 'error' && lastFlushPriority !== 'error')) {
             logger.debug('replay flush skipped — too soon since last flush');
             return;
         }
         lastFlushTime = now;
+        lastFlushPriority = priority;
 
         // Write any pending memory batch first.
         if (memBatch.length > 0) {
@@ -224,23 +255,26 @@ export function initReplay(ctx: SdkContext): void {
             };
 
             // Direct POST (not through transport — replay has its own endpoint).
-            const res = await fetch(`${config.endpoint}/replays`, {
-                method: 'POST',
-                headers: {
-                    'content-type': 'application/json',
-                    'x-reliable-key': config.publicKey,
-                },
-                body: JSON.stringify(payload),
-                credentials: 'omit',
-            });
+            const res = await postChunk(JSON.stringify(payload));
 
             if (res.ok) {
                 const body = await res.json();
-                pendingChunkUuid = body?.data?.uuid ?? null;
-                logger.debug('replay initial flush sent', pendingChunkUuid, events.length, 'events');
+                const chunkUuid: string | null = body?.data?.uuid ?? null;
+                logger.debug('replay initial flush sent', chunkUuid, events.length, 'events');
+
+                // This error upload covers the post-incident seconds of any
+                // network/click chunk still waiting to be extended: drop
+                // those extensions instead of uploading the same events twice.
+                if (priority === 'error') {
+                    for (const [uuid, ext] of pendingExtensions) {
+                        if (ext.priority === 'error') continue;
+                        clearTimeout(ext.timer);
+                        pendingExtensions.delete(uuid);
+                    }
+                }
 
                 // Start post-incident timer.
-                schedulePostIncident(startTs);
+                if (chunkUuid) schedulePostIncident(chunkUuid, startTs, priority);
             } else {
                 logger.warn('replay flush failed', res.status);
             }
@@ -249,12 +283,39 @@ export function initReplay(ctx: SdkContext): void {
         }
     }
 
-    function schedulePostIncident(originalStartTs: number): void {
-        if (postIncidentTimer) clearTimeout(postIncidentTimer);
+    /** POST a chunk, retrying while the backend does not know the session
+     *  yet (the /sessions upsert is still in the transport queue). */
+    async function postChunk(body: string): Promise<Response> {
+        for (let attempt = 0; ; attempt++) {
+            const res = await fetch(`${config.endpoint}/replays`, {
+                method: 'POST',
+                headers: {
+                    'content-type': 'application/json',
+                    'x-reliable-key': config.publicKey,
+                },
+                body,
+                credentials: 'omit',
+            });
+            if (res.status !== 400 || attempt >= UNKNOWN_SESSION_RETRY_DELAYS_MS.length) return res;
+            let text = '';
+            try { text = await res.clone().text(); } catch { /* unreadable body */ }
+            if (!/unknown session/i.test(text)) return res;
 
-        postIncidentTimer = setTimeout(async () => {
-            postIncidentTimer = null;
-            if (!pendingChunkUuid) return;
+            logger.debug('replay: session not known yet, retrying', attempt + 1);
+            // Push the queued /sessions upsert out now rather than waiting
+            // for the transport's debounce.
+            try { await ctx.transport.flush(); } catch { /* retry anyway */ }
+            await sleep(UNKNOWN_SESSION_RETRY_DELAYS_MS[attempt]!);
+        }
+    }
+
+    function schedulePostIncident(chunkUuid: string, originalStartTs: number, priority: ReplayTriggerPriority): void {
+        const existing = pendingExtensions.get(chunkUuid);
+        if (existing) clearTimeout(existing.timer);
+
+        const timer = setTimeout(async () => {
+            if (pendingExtensions.get(chunkUuid)?.timer !== timer) return;
+            pendingExtensions.delete(chunkUuid);
 
             // Write any remaining memory batch.
             if (memBatch.length > 0) {
@@ -271,7 +332,7 @@ export function initReplay(ctx: SdkContext): void {
                 const compressed = await compress(events);
                 if (!compressed) return;
 
-                const res = await fetch(`${config.endpoint}/replays/${pendingChunkUuid}`, {
+                const res = await fetch(`${config.endpoint}/replays/${chunkUuid}`, {
                     method: 'PATCH',
                     headers: {
                         'content-type': 'application/json',
@@ -293,20 +354,18 @@ export function initReplay(ctx: SdkContext): void {
             } catch (err) {
                 logger.debug('replay extend error', err);
             }
-
-            pendingChunkUuid = null;
         }, POST_INCIDENT_MS);
+        pendingExtensions.set(chunkUuid, { timer, priority });
     }
 
     // ── Flush on page unload (best effort, no post-incident) ────────────
 
     function onPageHide(): void {
-        if (postIncidentTimer) {
-            clearTimeout(postIncidentTimer);
-            postIncidentTimer = null;
-        }
-        // If there's a pending extension, try to send it now with keepalive.
-        if (pendingChunkUuid && memBatch.length > 0) {
+        const hadPending = pendingExtensions.size > 0;
+        for (const ext of pendingExtensions.values()) clearTimeout(ext.timer);
+        pendingExtensions.clear();
+        // Keep the tail of the recording in IDB (best effort).
+        if (hadPending && memBatch.length > 0) {
             const batch = memBatch.splice(0);
             // Synchronous-ish best effort — can't await in pagehide.
             try {
@@ -325,7 +384,8 @@ export function initReplay(ctx: SdkContext): void {
     teardown = () => {
         stopRrweb?.();
         clearInterval(batchTimer);
-        if (postIncidentTimer) clearTimeout(postIncidentTimer);
+        for (const ext of pendingExtensions.values()) clearTimeout(ext.timer);
+        pendingExtensions.clear();
         document.removeEventListener('visibilitychange', onVisibility);
         window.removeEventListener('pagehide', onPageHide);
         teardown = null;
@@ -341,13 +401,35 @@ export function destroyReplay(): void {
 // ── Trigger helper for other modules ────────────────────────────────────
 
 interface SdkContextWithReplay {
-    __replayFlush?: (triggerEventUuid: string) => Promise<void>;
+    __replayFlush?: (triggerEventUuid: string, priority: ReplayTriggerPriority) => Promise<void>;
 }
 
-/** Called by error/click/network modules to trigger a replay flush. */
-export function triggerReplayFlush(ctx: unknown, triggerEventUuid: string): void {
-    const flush = (ctx as SdkContextWithReplay).__replayFlush;
-    if (flush) {
-        void flush(triggerEventUuid);
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** A network event that is a 4xx answer: no replay for it. */
+function isClientErrorResponse(eventUuid: string): boolean {
+    const net = getRecentNetwork();
+    for (let i = net.length - 1; i >= 0; i--) {
+        const n = net[i]!;
+        if (n.eventUuid === eventUuid) return n.status >= 400 && n.status < 500;
     }
+    return false;
+}
+
+/**
+ * Called by error/click/network modules to trigger a replay flush.
+ * `priority` defaults to 'signal'. Network failures with a 4xx status are
+ * ignored (only status 0 and >= 500 trigger).
+ */
+export function triggerReplayFlush(
+    ctx: unknown,
+    triggerEventUuid: string,
+    priority: ReplayTriggerPriority = 'signal',
+): void {
+    const flush = (ctx as SdkContextWithReplay).__replayFlush;
+    if (!flush) return;
+    if (isClientErrorResponse(triggerEventUuid)) return;
+    void flush(triggerEventUuid, priority);
 }
